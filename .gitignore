@@ -1,0 +1,57 @@
+# Operating-system and editor files
+.DS_Store
+Thumbs.db
+Desktop.ini
+*.swp
+*.swo
+*~
+
+# Logs, status files, backups, and temporary output
+*.log
+*.status
+*.bak
+*.backup
+*.orig
+*.tmp
+/build/
+/dist/
+/tmp/
+/logs/
+/backup/
+/backups/
+
+# Images, firmware, packages, and device exports
+*.img
+*.img.gz
+*.img.xz
+*.iso
+*.bin
+*.apk
+*.ipk
+openwrt-config-*.tar.gz
+*.sysupgrade*
+network-connections.txt
+openwrt-router.xml
+openwrt-lan.xml
+openwrt-wan.xml
+
+# Credentials, subscriptions, and generated proxy configuration
+.env
+.env.*
+!.env.example
+id_rsa*
+id_ed25519*
+authorized_keys
+*.key
+*.pem
+*.p12
+*.pfx
+*.rsa.pub
+*subscription*
+*secret*
+*token*
+netflow.conf
+mihomo*.yaml
+mihomo*.yml
+clash*.yaml
+clash*.yml

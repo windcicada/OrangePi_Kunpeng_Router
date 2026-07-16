@@ -1,0 +1,278 @@
+#!/bin/sh
+
+CONFIG='wanmode.main'
+STATE_DIR='/var/run/wan-mode'
+STATE_FILE="$STATE_DIR/state"
+LOCK_DIR="$STATE_DIR/lock"
+
+mkdir -p "$STATE_DIR"
+
+cfg() { uci -q get "$CONFIG.$1" 2>/dev/null || true; }
+log_msg() { logger -t wan-mode -- "$*" 2>/dev/null || true; }
+state_get() {
+    [ -r "$STATE_FILE" ] || return 0
+    sed -n "s/^$1=//p" "$STATE_FILE" | head -n 1
+}
+
+write_state() {
+    state_active="$1"
+    state_result="$2"
+    state_error="$3"
+    state_ip="$4"
+    state_next="$5"
+    tmp="$STATE_DIR/state.$$"
+    {
+        printf 'configured_mode=%s\n' "$(cfg mode)"
+        printf 'active_mode=%s\n' "$state_active"
+        printf 'last_result=%s\n' "$state_result"
+        printf 'last_error=%s\n' "$state_error"
+        printf 'last_ip=%s\n' "$state_ip"
+        printf 'next_retry=%s\n' "$state_next"
+        printf 'updated_at=%s\n' "$(date '+%Y-%m-%d %H:%M:%S')"
+    } > "$tmp"
+    mv "$tmp" "$STATE_FILE"
+}
+
+acquire_lock() {
+    if mkdir "$LOCK_DIR" 2>/dev/null; then
+        printf '%s\n' "$$" > "$LOCK_DIR/pid"
+        trap 'rm -rf "$LOCK_DIR"' EXIT
+        trap 'rm -rf "$LOCK_DIR"; exit 0' INT TERM
+        return 0
+    fi
+    old_pid=$(cat "$LOCK_DIR/pid" 2>/dev/null || true)
+    if [ -n "$old_pid" ] && kill -0 "$old_pid" 2>/dev/null; then
+        return 1
+    fi
+    rm -rf "$LOCK_DIR"
+    mkdir "$LOCK_DIR" || return 1
+    printf '%s\n' "$$" > "$LOCK_DIR/pid"
+    trap 'rm -rf "$LOCK_DIR"' EXIT
+    trap 'rm -rf "$LOCK_DIR"; exit 0' INT TERM
+}
+
+iface_json() { ubus call "network.interface.$1" status 2>/dev/null || true; }
+iface_up() {
+    iface_json "$1" | jsonfilter -q -e '@.up' 2>/dev/null | grep -qx true
+}
+iface_l3() {
+    iface_json "$1" | jsonfilter -q -e '@.l3_device' 2>/dev/null
+}
+iface_ip() {
+    iface_json "$1" | jsonfilter -q -e '@["ipv4-address"][0].address' 2>/dev/null
+}
+route_ready() {
+    l3="$1"
+    [ -n "$l3" ] || return 1
+    ip -4 route show default dev "$l3" 2>/dev/null | grep -q '^default'
+}
+
+direct_probe() {
+    probe_url=$(cfg probe_url)
+    [ -n "$probe_url" ] || probe_url='http://www.baidu.com/'
+    probe_timeout=$(cfg probe_timeout)
+    [ -n "$probe_timeout" ] || probe_timeout=8
+    unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY all_proxy no_proxy NO_PROXY
+    code=$(curl -4 -sS --noproxy '*' --connect-timeout "$probe_timeout" \
+        --max-time "$probe_timeout" -o /dev/null -w '%{http_code}' \
+        "$probe_url" 2>/dev/null || true)
+    case "$code" in 2[0-9][0-9]) return 0 ;; *) return 1 ;; esac
+}
+
+wait_healthy() {
+    iface="$1"
+    wait_seconds="$2"
+    deadline=$(( $(date +%s) + wait_seconds ))
+    while [ "$(date +%s)" -lt "$deadline" ]; do
+        if iface_up "$iface"; then
+            l3=$(iface_l3 "$iface")
+            ip4=$(iface_ip "$iface")
+            if [ -n "$ip4" ] && route_ready "$l3" && direct_probe; then
+                return 0
+            fi
+        fi
+        sleep 2
+    done
+    return 1
+}
+
+wait_ready() {
+    iface="$1"
+    wait_seconds="$2"
+    deadline=$(( $(date +%s) + wait_seconds ))
+    while [ "$(date +%s)" -lt "$deadline" ]; do
+        if iface_up "$iface"; then
+            l3=$(iface_l3 "$iface")
+            ip4=$(iface_ip "$iface")
+            if [ -n "$ip4" ] && route_ready "$l3"; then return 0; fi
+        fi
+        sleep 2
+    done
+    return 1
+}
+
+is_campus_ip() {
+    ip4="$1"
+    cidr=$(cfg campus_cidr)
+    [ -n "$cidr" ] || cidr='172.19.0.0/16'
+    [ "${cidr#*/}" = 16 ] || return 1
+    wanted=$(printf '%s' "${cidr%/*}" | cut -d. -f1-2)
+    actual=$(printf '%s' "$ip4" | cut -d. -f1-2)
+    [ "$wanted" = "$actual" ]
+}
+
+campus_auth() {
+    [ "$(cfg campus_auth)" = 1 ] || return 0
+    [ -x /usr/sbin/wan-campus-auth ] || return 0
+    /usr/sbin/wan-campus-auth >/dev/null 2>&1
+}
+
+prepare_dhcp() {
+    dhcp_iface="$1"
+    wait_seconds="$2"
+    wait_ready "$dhcp_iface" "$wait_seconds" || return 1
+    dhcp_ip=$(iface_ip "$dhcp_iface")
+    if is_campus_ip "$dhcp_ip"; then
+        campus_auth || log_msg 'campus_auth=failed'
+    fi
+    wait_healthy "$dhcp_iface" 8
+}
+
+activate_dhcp() {
+    ifdown "$(cfg pppoe_interface)" 2>/dev/null || true
+    sleep 1
+    ifdown "$(cfg wan_interface)" 2>/dev/null || true
+    ifup "$(cfg wan_interface)" 2>/dev/null || true
+}
+activate_pppoe() {
+    ifdown "$(cfg wan_interface)" 2>/dev/null || true
+    sleep 1
+    ifdown "$(cfg pppoe_interface)" 2>/dev/null || true
+    ifup "$(cfg pppoe_interface)" 2>/dev/null || true
+}
+
+record_success() {
+    active="$1"
+    iface="$2"
+    write_state "$active" ok '' "$(iface_ip "$iface")" ''
+    log_msg "active=$active ip=$(iface_ip "$iface")"
+}
+record_failure() {
+    active="$1"
+    error="$2"
+    write_state "$active" failed "$error" '' "$(date '+%Y-%m-%d %H:%M:%S')"
+    log_msg "active=$active result=failed reason=$error"
+}
+ensure_proxy_stack() {
+    if [ -x /etc/init.d/netflow ] && ! pidof netflow >/dev/null 2>&1; then
+        /etc/init.d/netflow start >/dev/null 2>&1 || log_msg 'netflow_start=failed'
+    fi
+}
+
+select_auto() {
+    dhcp_iface=$(cfg wan_interface)
+    pppoe_iface=$(cfg pppoe_interface)
+    wait_seconds=$(cfg wait_seconds)
+    [ -n "$wait_seconds" ] || wait_seconds=30
+
+    activate_dhcp
+    if prepare_dhcp "$dhcp_iface" "$wait_seconds"; then
+        ensure_proxy_stack
+        record_success dhcp "$dhcp_iface"
+        return 0
+    fi
+    activate_pppoe
+    if wait_healthy "$pppoe_iface" "$wait_seconds"; then
+        ensure_proxy_stack
+        record_success pppoe "$pppoe_iface"
+        return 0
+    fi
+    record_failure none dhcp_and_pppoe_unhealthy
+    return 1
+}
+
+activate_manual() {
+    requested="$1"
+    wait_seconds=$(cfg wait_seconds)
+    [ -n "$wait_seconds" ] || wait_seconds=30
+    case "$requested" in
+        dhcp) activate_dhcp; iface=$(cfg wan_interface) ;;
+        pppoe) activate_pppoe; iface=$(cfg pppoe_interface) ;;
+        *) return 64 ;;
+    esac
+    if [ "$requested" = dhcp ]; then
+        prepare_dhcp "$iface" "$wait_seconds"
+    else
+        wait_healthy "$iface" "$wait_seconds"
+    fi
+    result=$?
+    if [ "$result" -eq 0 ]; then
+        ensure_proxy_stack
+        record_success "$requested" "$iface"
+        return 0
+    fi
+    record_failure "$requested" "${requested}_unhealthy"
+    return 1
+}
+
+monitor() {
+    acquire_lock || exit 0
+    interval=$(cfg monitor_interval)
+    [ -n "$interval" ] || interval=60
+    backoff=0
+
+    while :; do
+        configured=$(cfg mode)
+        [ -n "$configured" ] || configured=auto
+        active=$(state_get active_mode)
+        if [ "$configured" = auto ]; then
+            if [ "$active" = dhcp ] && wait_healthy "$(cfg wan_interface)" 8; then
+                ensure_proxy_stack
+                write_state dhcp ok '' "$(iface_ip "$(cfg wan_interface)")" ''
+                backoff=0; sleep "$interval"; continue
+            fi
+            if [ "$active" = pppoe ] && wait_healthy "$(cfg pppoe_interface)" 8; then
+                ensure_proxy_stack
+                write_state pppoe ok '' "$(iface_ip "$(cfg pppoe_interface)")" ''
+                backoff=0; sleep "$interval"; continue
+            fi
+            if select_auto; then backoff=0; sleep "$interval"; continue; fi
+            [ "$backoff" -gt 0 ] 2>/dev/null || backoff=30
+            sleep "$backoff"
+            case "$backoff" in 30) backoff=60 ;; 60) backoff=120 ;; *) backoff=300 ;; esac
+        else
+            if [ "$active" = "$configured" ]; then
+                if [ "$configured" = dhcp ] && wait_healthy "$(cfg wan_interface)" 8; then
+                    ensure_proxy_stack; sleep "$interval"; continue
+                fi
+                if [ "$configured" = pppoe ] && wait_healthy "$(cfg pppoe_interface)" 8; then
+                    ensure_proxy_stack; sleep "$interval"; continue
+                fi
+            fi
+            if activate_manual "$configured"; then sleep "$interval"; else sleep 30; fi
+        fi
+    done
+}
+
+status() {
+    if [ -r "$STATE_FILE" ]; then
+        cat "$STATE_FILE"
+    else
+        printf 'configured_mode=%s\n' "$(cfg mode)"
+        printf 'active_mode=unknown\nlast_result=unknown\n'
+    fi
+}
+set_mode() {
+    requested="$1"
+    case "$requested" in auto|dhcp|pppoe) ;; *) return 64 ;; esac
+    uci set "$CONFIG.mode=$requested"
+    uci commit wanmode
+    /etc/init.d/wan-mode restart
+}
+
+case "${1:-status}" in
+    auto|dhcp|pppoe) set_mode "$1" ;;
+    monitor) monitor ;;
+    status) status ;;
+    *) echo 'usage: wan-mode [auto|dhcp|pppoe|status]' >&2; exit 64 ;;
+esac
